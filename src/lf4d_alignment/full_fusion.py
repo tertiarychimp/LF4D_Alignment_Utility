@@ -911,7 +911,9 @@ def _fuse_one_column_slabbed(
             "unstraightened_debug_tile_file": None,
         }
         write_progress(progress, group_id, status="completed", worker_id=os.getpid(), thread_count=thread_count,
-                       stage="complete", scene_ids=ids, **timestamp_fields("column_finished"))
+                       stage="complete", scene_ids=ids,
+                       final_preblend_ncc=[pair.get("final_preblend_ncc") for pair in pair_records],
+                       **timestamp_fields("column_finished"))
         return result
     except Exception as error:
         write_progress(progress, group_id, status="failed", worker_id=os.getpid(), thread_count=thread_count,

@@ -4,16 +4,24 @@ Dockerized CZI registration and fusion utility for ZEN/CZMAC workflows.
 
 ## Distribution
 
-The public release image is `tertiarychimp/lf4d-alignment:0.2.0`.
+The public release image is `tertiarychimp/lf4d-alignment:0.2.1`.
 
 ```powershell
-docker pull tertiarychimp/lf4d-alignment:0.2.0
+docker pull tertiarychimp/lf4d-alignment:0.2.1
 ```
 
 The installable ZEN macro and its workflow guide are packaged together at
 `external_resources/LF4D_Fusion_ZEN.zip`. See its `ReadMe.txt` for ZEN TCP
 Macro setup, NVMe staging requirements, macro installation, and use of the
 `LF4D_IMAGE` override for a later compatible image.
+
+## Release 0.2.1
+
+The progress window now shows the lowest, median, and highest final preblend
+seam NCC for each completed Z-column. Hover over a cell to see its score and
+color threshold. **Cancel fusion** stops the displayed run and removes its
+temporary files once Docker and ZEN release them. Update the Windows publisher
+and progress scripts from this release alongside the Docker image.
 
 ## Release 0.2.0
 
@@ -65,7 +73,17 @@ of Docker-visible available RAM, then allocates native registration threads per
 worker to avoid CPU oversubscription. `-Workers N` can lower this automatic
 allocation but cannot exceed the safety budget. A detached host progress window
 shows per-column state plus CPU, GPU, memory, and disk activity; closing it does
-not interrupt the fusion job.
+not interrupt the fusion job. The NCC cells show the lowest, median, and highest
+final preblend seam scores for each completed Z-column. Scores above 50% are
+green, scores from 20% through 50% are yellow, and lower scores are red.
+Columns without valid seam scores show N/A. Images that report scores only
+in the tile manifest show the NCC cells after the manifest is written.
+
+Use **Cancel fusion** in the progress window to stop that run and remove its
+temporary staging files. If ZEN is assembling the result, cancellation
+waits for assembly to stop before cleaning its files. The publisher turns
+off cancellation when completed copies are ready to publish. Closing the
+progress window leaves the run active.
 
 
 ### Overlap NCC volume
@@ -110,6 +128,6 @@ The launcher requests one native thread per worker. The progress window opens au
 exports only the selected source channel, with a separate red or green
 display channel for each aligned stack.
 
-ZEN uses `tertiarychimp/lf4d-alignment:0.2.0` by default. Set `LF4D_IMAGE`
+ZEN uses `tertiarychimp/lf4d-alignment:0.2.1` by default. Set `LF4D_IMAGE`
 in ZEN's environment to select another image. The PowerShell publisher also
 takes `-OutputDirectory` directly. When omitted, it publishes beside the input.

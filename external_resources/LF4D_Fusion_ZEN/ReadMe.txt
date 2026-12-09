@@ -19,12 +19,12 @@ Container installation
 ----------------------
 From PowerShell, install the public LF4D release image:
 
-    docker pull tertiarychimp/lf4d-alignment:0.2.0
+    docker pull tertiarychimp/lf4d-alignment:0.2.1
 
-The macro uses tertiarychimp/lf4d-alignment:0.2.0 by default. To select a later
+The macro uses tertiarychimp/lf4d-alignment:0.2.1 by default. To select a later
 compatible release explicitly, set LF4D_IMAGE before starting ZEN:
 
-    [Environment]::SetEnvironmentVariable('LF4D_IMAGE', 'tertiarychimp/lf4d-alignment:0.2.0', 'User')
+    [Environment]::SetEnvironmentVariable('LF4D_IMAGE', 'tertiarychimp/lf4d-alignment:0.2.1', 'User')
 
 Close and reopen ZEN after setting LF4D_IMAGE.
 
@@ -45,8 +45,13 @@ Running the workflow
 2. Run "LF4D Fusion Utility". The progress window opens automatically. The output folder defaults to the last folder used. Enable "Open Fusion results when completed" to open the fused CZI and any unfused review CZIs in ZEN. Select the registration channel, output folder, and
    worker limit. The optional quality-control review uses only intensities from
    the selected registration channel, with one red or green display channel per
-   source stack. ZEN uses the public 0.2.0 image by default. Set LF4D_IMAGE to override the image.
+   source stack. ZEN uses the public 0.2.1 image by default. Set LF4D_IMAGE to override the image.
 3. The macro starts the background fusion job and returns control to ZEN.
+   Each completed Z-column shows its lowest, median, and highest final seam NCC.
+   Green is above 50%; yellow is 20% through 50%; red is below 20%. Hover over a
+   cell for its decimal score and the color meaning. Use "Cancel fusion" to
+   stop the displayed run and remove its temporary working files. Closing the
+   progress window leaves fusion running.
 4. The result is written to the selected output folder as
    <input-stem>_output_YYYYMMDDHHMM.czi, with a companion .czi.json validation record.
 

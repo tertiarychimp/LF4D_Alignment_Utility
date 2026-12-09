@@ -49,9 +49,9 @@ if ($LaunchedFromZen) {
     }
   } finally { $probeProcess.Dispose() }
 }
-if ([string]::IsNullOrWhiteSpace($Image)) { $Image = 'tertiarychimp/lf4d-alignment:0.2.0' }
+if ([string]::IsNullOrWhiteSpace($Image)) { $Image = 'tertiarychimp/lf4d-alignment:0.2.1' }
 if ($WriteUnfusedReview -and $Image -eq 'tertiarychimp/lf4d-alignment:0.1.0') {
-  throw "The selected Docker image ($Image) does not support the unfused review checkbox. Pull tertiarychimp/lf4d-alignment:0.2.0 and update LF4D_IMAGE."
+  throw "The selected Docker image ($Image) does not support the unfused review checkbox. Pull tertiarychimp/lf4d-alignment:0.2.1 and update LF4D_IMAGE."
 }
 Write-Host "Docker image: $Image"
 $item=Get-Item -LiteralPath $InputCzi
@@ -77,12 +77,78 @@ if(Test-Path -LiteralPath ($target+'.json')){throw "Refusing to overwrite existi
 if(Test-Path -LiteralPath $target){throw "Refusing to overwrite existing output: $target"}
 $id=[guid]::NewGuid().ToString('N'); $name="lf4d-parallel-fusion-$id"
 $stage=Join-Path $nvmeRoot ".lf4d-parallel-fusion-$id"; New-Item -ItemType Directory -Path $stage | Out-Null
+$control = Join-Path $env:LOCALAPPDATA "LF4D/Runs/$id"
+[void](New-Item -ItemType Directory -Path $control -Force)
+$decision = Join-Path $control 'decision'
+$cancelGate = [Threading.Mutex]::new($false, "Local\LF4D-Fusion-$id")
 $containerCreated = $false
+$zenWriting = $false
+$cancelled = $false
+$pending = [Collections.Generic.List[object]]::new()
+
+function Set-RunState($state, $detail = '') {
+  @{ state = $state; detail = $detail } | ConvertTo-Json -Compress |
+    Set-Content -LiteralPath (Join-Path $control 'state.json') -Encoding UTF8
+}
+
+function Test-Cancellation {
+  (Test-Path -LiteralPath $decision) -and ([IO.File]::ReadAllText($decision) -eq 'cancel')
+}
+
+function Assert-NotCancelled {
+  if (Test-Cancellation) { throw [OperationCanceledException]::new('Fusion cancelled.') }
+}
+
+function Start-DockerCommand($arguments) {
+  $info = [Diagnostics.ProcessStartInfo]::new((Get-Command docker.exe -CommandType Application).Source, $arguments)
+  $info.UseShellExecute = $false
+  $info.CreateNoWindow = $true
+  $info.RedirectStandardOutput = $true
+  $info.RedirectStandardError = $true
+  [Diagnostics.Process]::Start($info)
+}
+
+function Remove-RunContainer {
+  if (!$script:containerCreated) { return }
+  $remove = Start-DockerCommand "rm -f $name"
+  try {
+    $stdout = $remove.StandardOutput.ReadToEndAsync()
+    $stderr = $remove.StandardError.ReadToEndAsync()
+    if (!$remove.WaitForExit(15000)) {
+      $remove.Kill()
+      throw 'Docker did not confirm container removal.'
+    }
+    if ($remove.ExitCode -ne 0 -and $stderr.Result -notmatch 'No such container') {
+      throw ("Docker could not remove the run container. " + $stderr.Result)
+    }
+    $script:containerCreated = $false
+  } finally { $remove.Dispose() }
+}
+
+function Stage-OutputCopy($source, $destinationFile) {
+  Assert-NotCancelled
+  $partial = "$destinationFile.partial-$id"
+  $inputStream = [IO.File]::OpenRead($source)
+  try {
+    $outputStream = [IO.File]::Open($partial, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+    $pending.Add(@{ partial = $partial; final = $destinationFile })
+    try {
+      $buffer = New-Object byte[] (4MB)
+      while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+        Assert-NotCancelled
+        $outputStream.Write($buffer, 0, $read)
+      }
+    } finally { $outputStream.Dispose() }
+  } finally { $inputStream.Dispose() }
+}
+
+Set-RunState 'running'
+Write-Host "Run control: $control"
 try {
   if (!$HideProgressWindow) {
     $viewer = Join-Path $PSScriptRoot 'Show-FusionProgress.ps1'
     $viewerLaunch = [Diagnostics.ProcessStartInfo]::new('powershell.exe')
-    $viewerLaunch.Arguments = '-NoProfile -STA -ExecutionPolicy Bypass -File "{0}" -StageDirectory "{1}"' -f $viewer, $stage
+    $viewerLaunch.Arguments = '-NoProfile -STA -ExecutionPolicy Bypass -File "{0}" -StageDirectory "{1}" -ControlDirectory "{2}"' -f $viewer, $stage, $control
     $viewerLaunch.UseShellExecute = $false
     $viewerLaunch.CreateNoWindow = $true
     [Diagnostics.Process]::Start($viewerLaunch).Dispose()
@@ -91,10 +157,26 @@ try {
   if ($null -ne $Workers) { $dockerArgs += @('--max-workers', $Workers) }
   if ($null -ne $NativeThreadsPerWorker) { $dockerArgs += @('--native-threads-per-worker', $NativeThreadsPerWorker) }
   if ($WriteUnfusedReview) { $dockerArgs += '--write-unfused-review' }
+  Assert-NotCancelled
   docker @dockerArgs | Out-Null
   if ($LASTEXITCODE) { throw 'Docker container creation failed.' }
   $containerCreated = $true
-  docker start -a $name; if($LASTEXITCODE){throw 'Parallel fusion container failed.'}
+  Assert-NotCancelled
+  docker start $name | Out-Null
+  if ($LASTEXITCODE) { throw 'Parallel fusion container failed to start.' }
+  $waiter = Start-DockerCommand "wait $name"
+  try {
+    while (!$waiter.WaitForExit(300)) { Assert-NotCancelled }
+    Assert-NotCancelled
+    $workerExit = $waiter.StandardOutput.ReadToEnd().Trim()
+    if ($waiter.ExitCode -ne 0) { throw ('Could not wait for the fusion container. ' + $waiter.StandardError.ReadToEnd()) }
+    docker logs $name
+    if ($workerExit -ne '0') { throw "Parallel fusion container failed with exit code $workerExit." }
+  } finally {
+    if (!$waiter.HasExited) { $waiter.Kill() }
+    $waiter.Dispose()
+  }
+  Assert-NotCancelled
   $manifestPath=Join-Path $stage 'tile_manifest.json'; if(!(Test-Path $manifestPath)){throw 'Tile manifest was not produced.'}
   $manifest=Get-Content $manifestPath -Raw | ConvertFrom-Json
   $manifest.tile_files=@($manifest.tile_files | ForEach-Object { Join-Path $stage ('tiles\' + [IO.Path]::GetFileName($_)) })
@@ -132,17 +214,37 @@ try {
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $runner = Join-Path $projectRoot 'tools\run_zen_workspace_macro.py'
 $macro = Join-Path $projectRoot 'zen_macros\AssembleFusedTilesZeroCopy.py'
-  python $runner $macro --timeout 60 --tile-manifest $manifestPath
+  $assemblyLog = Join-Path $control 'assembly.log'
+  $zenGate = [Threading.Mutex]::new($false, 'Local\LF4D-ZEN-Bridge')
+  try {
+    while (!$zenGate.WaitOne(300)) { Assert-NotCancelled }
+    try {
+      Assert-NotCancelled
+      $zenWriting = $true
+      python $runner $macro --timeout 60 --tile-manifest $manifestPath --log $assemblyLog
+      if ((Test-Path -LiteralPath $assemblyLog) -and
+          (Select-String -LiteralPath $assemblyLog -Pattern '^\[ZEN-RUNNER\] exit_code: ' -Quiet)) {
+        $zenWriting = $false
+      }
+      Assert-NotCancelled
+      if ($zenWriting) { throw "ZEN did not confirm that assembly ended. See $assemblyLog" }
+    } finally { $zenGate.ReleaseMutex() }
+  } finally { $zenGate.Dispose() }
   if(!(Test-Path -LiteralPath $stagedFinal)){throw 'ZEN compositor did not produce final CZI in NVMe staging.'}
   $resultPath = $stagedFinal + '.json'; if(!(Test-Path -LiteralPath $resultPath)){throw 'ZEN compositor did not produce a validation result.'}
   $result = Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json
   if(@($result.verified_tile_starts_xy_px.PSObject.Properties).Count -ne @($manifest.columns).Count){throw 'ZEN compositor did not validate every final tile placement.'}
-  [IO.File]::Copy($stagedFinal, $target)
-  if ($stagedQc) {
-    [IO.File]::Copy($stagedQc, $qcTarget)
-  }
-  foreach ($review in $reviewCopies) { [IO.File]::Copy($review.source, $review.target) }
-  [IO.File]::Copy($resultPath, ($target+'.json'))
+  Stage-OutputCopy $stagedFinal $target
+  if ($stagedQc) { Stage-OutputCopy $stagedQc $qcTarget }
+  foreach ($review in $reviewCopies) { Stage-OutputCopy $review.source $review.target }
+  Stage-OutputCopy $resultPath ($target+'.json')
+  [void]$cancelGate.WaitOne()
+  try {
+    Assert-NotCancelled
+    [IO.File]::WriteAllText($decision, 'publish')
+  } finally { $cancelGate.ReleaseMutex() }
+  Set-RunState 'publishing'
+  foreach ($copy in $pending) { [IO.File]::Move($copy.partial, $copy.final) }
   if ($OpenResultsInZen) {
     $openRequest = Join-Path $stage 'open_results.json'
     $openLog = Join-Path $stage 'open_results.log'
@@ -151,7 +253,11 @@ $macro = Join-Path $projectRoot 'zen_macros\AssembleFusedTilesZeroCopy.py'
     if ($stagedQc) { $files += $qcTarget }
     [IO.File]::WriteAllText($openRequest, (ConvertTo-Json -InputObject $files), [Text.UTF8Encoding]::new($false))
     try {
-      python $runner (Join-Path $projectRoot 'zen_macros\OpenPublishedFusionResults.py') --timeout 120 --tile-manifest $openRequest --log $openLog
+      $openGate = [Threading.Mutex]::new($false, 'Local\LF4D-ZEN-Bridge')
+      [void]$openGate.WaitOne()
+      try {
+        python $runner (Join-Path $projectRoot 'zen_macros\OpenPublishedFusionResults.py') --timeout 120 --tile-manifest $openRequest --log $openLog
+      } finally { $openGate.ReleaseMutex(); $openGate.Dispose() }
       if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $openLog) -or
           !(Select-String -LiteralPath $openLog -SimpleMatch '[ZEN-RUNNER] status: ok' -Quiet)) {
         throw "ZEN did not confirm opening the results. See $openLog"
@@ -165,7 +271,51 @@ $macro = Join-Path $projectRoot 'zen_macros\AssembleFusedTilesZeroCopy.py'
       }
     }
   }
+  Set-RunState 'completed'
   Write-Output $target
+} catch {
+  if (Test-Cancellation) {
+    $cancelled = $true
+    Set-RunState 'cancelling'
+  } else {
+    Set-RunState 'failed' $_.Exception.Message
+    throw
+  }
 } finally {
-  if ($containerCreated) { docker rm -f $name 2>$null | Out-Null }
+  $cleanupErrors = [Collections.Generic.List[string]]::new()
+  try { Remove-RunContainer } catch { $cleanupErrors.Add($_.Exception.Message) }
+  foreach ($copy in $pending) {
+    try { [IO.File]::Delete($copy.partial) } catch { $cleanupErrors.Add($copy.partial + ': ' + $_.Exception.Message) }
+  }
+  if ($cancelled) {
+    if ($zenWriting -or $containerCreated) {
+      $cleanupErrors.Add("Staging may still be in use: $stage")
+    } else {
+      try {
+        $resolved = (Resolve-Path -LiteralPath $stage).ProviderPath
+        $expected = [IO.Path]::GetFullPath((Join-Path $nvmeRoot ".lf4d-parallel-fusion-$id"))
+        $stageItem = Get-Item -LiteralPath $resolved -Force
+        if ($resolved -ine $expected -or ($stageItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+          throw 'Staging path does not match the run directory.'
+        }
+        [IO.Directory]::Delete($resolved, $true)
+      } catch { $cleanupErrors.Add($stage + ': ' + $_.Exception.Message) }
+    }
+    $detail = $cleanupErrors -join [Environment]::NewLine
+    if ($detail) {
+      Set-RunState 'cancel_incomplete' $detail
+      Write-Warning ("Cancellation incomplete. " + $detail)
+    } else {
+      Set-RunState 'cancelled'
+      Write-Host 'Fusion cancelled.'
+    }
+  } elseif ($cleanupErrors.Count) {
+    Write-Warning ($cleanupErrors -join [Environment]::NewLine)
+  }
+  $cancelGate.Dispose()
+}
+
+if ($cancelled) {
+  if ($cleanupErrors.Count) { exit 1 }
+  exit 0
 }
