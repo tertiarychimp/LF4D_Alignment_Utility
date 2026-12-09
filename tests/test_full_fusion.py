@@ -120,7 +120,7 @@ def test_affine_with_unchanged_fft_transform_is_not_accepted(monkeypatch):
     fixed = np.tile([4, 2, 0, 6], (5, 4, 1))
     moving = np.tile([1, 3, 0, 1], (5, 4, 1))
     left = np.concatenate((np.zeros((2, 4, 4)), fixed))
-    monkeypatch.setattr(full_fusion, "phase_correlation_shift", lambda *args: (0, 0, 0))
+    monkeypatch.setattr(full_fusion, "phase_correlation_peaks", lambda *args: [(0, 0, 0)])
     monkeypatch.setattr(full_fusion, "affine_ncc", lambda *args: (sitk.AffineTransform(3), 0.0, {}))
 
     def unavailable_bspline(*args):
@@ -132,4 +132,58 @@ def test_affine_with_unchanged_fft_transform_is_not_accepted(monkeypatch):
     assert affine["comparison_valid_voxels"] == fixed.size
     assert affine["ncc"] == affine["initializer_ncc"] == qc["bounded_fft_ncc"]
     assert not affine["accepted"]
-    assert qc["selected_stage"] == "bounded_fft"
+    assert qc["selected_stage"] == "metadata_translation"
+
+
+def test_source_slab_bounds_include_interior_nonlinear_z_extrema():
+    spacing = (1.0, 1.0, 2.0)
+    reference = sitk.Image([5, 5, 4], sitk.sitkUInt8)
+    reference.SetSpacing(spacing)
+    reference.SetOrigin((0.0, 0.0, 20.0))
+    displacement = np.zeros((4, 5, 5, 3), dtype=np.float64)
+    displacement[1, 2, 2, 2] = -10.0
+    displacement[2, 2, 2, 2] = 18.0
+    field = sitk.GetImageFromArray(displacement, isVector=True)
+    field.CopyInformation(reference)
+    assert full_fusion._source_z_bounds(field, 40, spacing[2]) == (5, 23)
+    assert full_fusion._source_z_bounds(field, 20, spacing[2]) == (5, 20)
+    assert full_fusion._source_z_bounds(field, 4, spacing[2]) == (0, 0)
+
+
+def test_affine_trial_projection_enforces_scale_rotation_and_shear():
+    from lf4d_alignment.overlap_refinement import _bounded_affine_matrix, affine_plausible
+
+    tx = sitk.AffineTransform(3)
+    tx.SetMatrix(_bounded_affine_matrix(
+        np.array([0.4, -0.1, 0.3]), np.array([[0.8, 0.45, 0.0], [0.45, 1.3, 0.2], [0.0, 0.2, 1.0]]),
+    ).ravel().tolist())
+    valid, values = affine_plausible(tx)
+    assert valid
+    assert min(values["scale_singular_values"]) >= 0.90
+    assert max(values["scale_singular_values"]) <= 1.10
+    assert values["rotation_degrees"] <= 5.0
+    assert values["max_shear"] <= 0.10
+
+
+def test_refinement_requires_ncc_gain_coverage_and_positive_jacobian():
+    accept = full_fusion._accept_refinement
+    assert accept(.4, .6, .90, .01)
+    assert not accept(.4, .6, .899, .01)
+    assert not accept(.4, .6, 1, 0)
+    assert not accept(.4, .39, 1, 1)
+
+
+def test_final_bspline_gate_rejects_decline_on_same_voxels(monkeypatch):
+    reference = sitk.Image([4, 1, 1], sitk.sitkUInt8)
+    monkeypatch.setattr(full_fusion, "_slab_displacement", lambda transform, slab: transform)
+    monkeypatch.setattr(full_fusion, "_source_z_bounds", lambda *args: (0, 1))
+    valid = np.ones((1, 1, 4), dtype=bool)
+    monkeypatch.setattr(full_fusion, "_source_slab_geometry", lambda *args: (args[-2], valid, None))
+    monkeypatch.setattr(full_fusion, "read_scene_slab", lambda *args: None)
+    monkeypatch.setattr(full_fusion, "_resample_source_slab", lambda *args: np.array(args[-1]).reshape(1, 1, 4))
+    report = full_fusion._validate_final_bspline(
+        None, 0, [0, 1], [(1, 1, 4)] * 2,
+        ([0, 1, 2, 3], [0, 1, 2, 3], [3, 2, 1, 0]), reference, (1, 1, 1), 1,
+    )
+    assert report == {"initializer_ncc": 1.0, "candidate_ncc": -1.0, "shared_voxels": 4,
+                      "retained_support_fraction": 1.0, "accepted": False}

@@ -11,3 +11,6 @@ dist/
 artifacts/
 SourceDocs/
 deliverables/
+.zen_bridge/
+.chart-data-*/
+.build_template_extract/

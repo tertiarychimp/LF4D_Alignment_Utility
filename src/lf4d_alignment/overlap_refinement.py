@@ -4,6 +4,9 @@ from __future__ import annotations
 from time import perf_counter
 import numpy as np
 import SimpleITK as sitk
+from scipy.ndimage import map_coordinates
+from scipy.optimize import minimize
+from scipy.spatial.transform import Rotation
 
 
 def image(data: np.ndarray, spacing: tuple[float, float, float]) -> sitk.Image:
@@ -29,9 +32,16 @@ def accept_candidate(initializer_ncc: float, candidate_ncc: float) -> bool:
     return bool(candidate_ncc > initializer_ncc)
 
 
+_AFFINE_ROTATION_DEGREES = 5.0
+_AFFINE_MIN_SCALE = 0.90
+_AFFINE_MAX_SCALE = 1.10
+_AFFINE_MAX_SHEAR = 0.10
+
+
 def affine_plausible(
-    transform: sitk.Transform, max_rotation_degrees: float = 5.0,
-    min_scale: float = 0.90, max_scale: float = 1.10, max_shear: float = 0.10,
+    transform: sitk.Transform, max_rotation_degrees: float = _AFFINE_ROTATION_DEGREES,
+    min_scale: float = _AFFINE_MIN_SCALE, max_scale: float = _AFFINE_MAX_SCALE,
+    max_shear: float = _AFFINE_MAX_SHEAR,
 ) -> tuple[bool, dict]:
     """Reject global fits that improve a metric by implausibly warping tissue.
 
@@ -161,27 +171,99 @@ def crop_affine_to_volume_transform(
     return result
 
 
+def _bounded_affine_matrix(rotation_vector: np.ndarray, symmetric: np.ndarray) -> np.ndarray:
+    """Map every optimizer trial to a proper, physically admissible affine."""
+    # Stay inside the inclusive limits even after polar decomposition roundoff.
+    margin = 1e-8
+    maximum_rotation = np.deg2rad(_AFFINE_ROTATION_DEGREES - margin)
+    angle = np.linalg.norm(rotation_vector)
+    rotation = Rotation.from_rotvec(rotation_vector * min(1.0, maximum_rotation / max(angle, margin)))
+    eigenvalues, eigenvectors = np.linalg.eigh(symmetric)
+    eigenvalues = np.clip(eigenvalues, _AFFINE_MIN_SCALE + margin, _AFFINE_MAX_SCALE - margin)
+    stretch = (eigenvectors * eigenvalues) @ eigenvectors.T
+    diagonal = np.diag(np.diag(stretch))
+    off_diagonal = stretch - diagonal
+    shear = np.max(np.abs(off_diagonal))
+    # The diagonal and spectral-clipped stretch both obey the scale limits.
+    # Their convex combination retains those limits while capping shear.
+    factor = min(1.0, (_AFFINE_MAX_SHEAR - margin) / max(shear, margin))
+    return rotation.as_matrix() @ (diagonal + factor * off_diagonal)
+
+
 def affine_ncc(fixed_data: np.ndarray, moving_data: np.ndarray, spacing: tuple[float, float, float], initial_shift_zyx: tuple[int, int, int]) -> tuple[sitk.Transform, float, dict]:
-    """Return a masked ANTS-NCC affine transform in the overlap-crop frame."""
-    fixed, moving = image(fixed_data, spacing), image(moving_data, spacing)
-    tx = sitk.AffineTransform(3)
-    tx.SetCenter(fixed.TransformContinuousIndexToPhysicalPoint([(n - 1) / 2 for n in fixed.GetSize()]))
-    tx.SetTranslation(tuple(-v for v in (initial_shift_zyx[2] * spacing[0], initial_shift_zyx[1] * spacing[1], initial_shift_zyx[0] * spacing[2])))
-    method = sitk.ImageRegistrationMethod(); method.SetMetricAsANTSNeighborhoodCorrelation(4)
-    method.SetMetricFixedMask(mask(np.ones_like(fixed_data), spacing)); method.SetMetricMovingMask(mask(np.ones_like(moving_data), spacing))
-    method.SetInterpolator(sitk.sitkLinear); method.SetOptimizerAsRegularStepGradientDescent(1.0, .001, 80, .0)
-    method.SetOptimizerScalesFromPhysicalShift(); method.SetShrinkFactorsPerLevel([4,2,1]); method.SetSmoothingSigmasPerLevel([2,1,0]); method.SetInitialTransform(tx, inPlace=False)
-    started=perf_counter(); result=method.Execute(fixed,moving)
-    return result, perf_counter()-started, {"optimizer_stop": method.GetOptimizerStopConditionDescription(), "metric_value": method.GetMetricValue()}
+    """Fit translation, rotation and stretch by sampled NCC inside the affine limits."""
+    started = perf_counter()
+    pitch = np.asarray(spacing)
+    size = np.array(fixed_data.shape[::-1])
+    moving_size = np.array(moving_data.shape[::-1])
+    center = (size - 1) * pitch / 2
+    translation = -np.asarray(initial_shift_zyx[::-1]) * pitch
+    # Keep every nominal Z plane and subsample XY for the fitting objective.
+    z, y, x = np.indices(fixed_data[:, ::4, ::4].shape)
+    xyz = np.column_stack((4 * x.ravel(), 4 * y.ravel(), z.ravel()))
+    initial_coords = xyz + translation / pitch
+    supported = np.all((initial_coords >= -.5) & (initial_coords < moving_size - .5), axis=1)
+    points = xyz[supported] * pitch - center
+    fixed = fixed_data[:, ::4, ::4].ravel()[supported].astype(np.float64)
+    fixed -= fixed.mean() if fixed.size else 0.0
+    fixed_energy = np.sum(fixed ** 2)
+    moving = moving_data.astype(np.float64)
+
+    def matrix(parameters: np.ndarray) -> np.ndarray:
+        r, s = parameters[3:6] / 100, parameters[6:] / 100
+        xx, yy, zz, xy, xz, yz = s
+        stretch = np.array([[1 + xx, xy, xz], [xy, 1 + yy, yz], [xz, yz, 1 + zz]])
+        return _bounded_affine_matrix(r, stretch)
+
+    def objective(parameters: np.ndarray) -> float:
+        coords = (np.einsum("ij,kj->ik", points, matrix(parameters)) +
+                  center + translation + parameters[:3]) / pitch
+        inside = np.all((coords >= -.5) & (coords < moving_size - .5), axis=1)
+        samples = map_coordinates(moving, coords.T[::-1], order=1, mode="nearest", prefilter=False)
+        samples[~inside] = 0.0
+        samples -= samples.mean()
+        energy = np.sum(samples ** 2) * fixed_energy
+        score = float(np.sum(fixed * samples) / np.sqrt(energy)) if energy else 0.0
+        return -score + 2 * max(0.0, .90 - float(inside.mean()))
+
+    params = np.zeros(12)
+    if fixed_energy > 0:
+        contraction = params.copy()
+        contraction[6:9] = -5
+        params = min((params, contraction), key=objective)
+        optimized = minimize(
+            objective, params, method="L-BFGS-B",
+            options={"eps": 1e-3, "maxiter": 65, "ftol": 1e-8},
+        )
+        params = optimized.x
+        stop = str(optimized.message)
+    else:
+        stop = "No varying fixed samples within the initializer support."
+    result = sitk.AffineTransform(3)
+    result.SetCenter(tuple(center))
+    result.SetMatrix(matrix(params).ravel().tolist())
+    result.SetTranslation(tuple(translation + params[:3]))
+    return result, perf_counter() - started, {
+        "optimizer_stop": stop, "metric_value": objective(params) if fixed_energy else 0.0,
+        "optimizer_metric": "sampled Pearson NCC", "fitting_samples": int(fixed.size),
+    }
 
 
-def bspline_mi(fixed_data: np.ndarray, moving_data: np.ndarray, moving_support: np.ndarray, spacing: tuple[float, float, float]) -> tuple[sitk.Transform, float, dict]:
+def bspline_mi(
+    fixed_data: np.ndarray, moving_data: np.ndarray, moving_support: np.ndarray,
+    spacing: tuple[float, float, float], *, mesh: tuple[int, int, int] = (4, 4, 3),
+    shrink: tuple[int, ...] = (4,), fixed_support: np.ndarray | None = None,
+) -> tuple[sitk.Transform, float, dict]:
     """Return a coarse masked B-spline residual for later overlap tapering."""
     fixed, moving = image(fixed_data, spacing), image(moving_data, spacing)
-    tx = sitk.BSplineTransformInitializer(fixed, [4, 4, 3])
+    tx = sitk.BSplineTransformInitializer(fixed, list(mesh))
     method = sitk.ImageRegistrationMethod(); method.SetMetricAsMattesMutualInformation(50)
-    method.SetMetricFixedMask(mask(np.ones_like(fixed_data), spacing)); method.SetMetricMovingMask(mask(moving_support, spacing))
+    method.SetMetricFixedMask(mask(np.ones_like(fixed_data) if fixed_support is None else fixed_support, spacing))
+    method.SetMetricMovingMask(mask(moving_support, spacing))
     method.SetInterpolator(sitk.sitkLinear); method.SetOptimizerAsGradientDescentLineSearch(2.0, 10, convergenceMinimumValue=1e-4, convergenceWindowSize=5)
-    method.SetOptimizerScalesFromPhysicalShift(); method.SetShrinkFactorsPerLevel([4]); method.SetSmoothingSigmasPerLevel([2]); method.SetInitialTransform(tx, inPlace=False)
+    method.SetOptimizerScalesFromPhysicalShift()
+    method.SetShrinkFactorsPerLevel(list(shrink))
+    method.SetSmoothingSigmasPerLevel([factor / 2 for factor in shrink])
+    method.SetInitialTransform(tx, inPlace=False)
     started=perf_counter(); result=method.Execute(fixed,moving)
-    return result, perf_counter()-started, {"optimizer_stop": method.GetOptimizerStopConditionDescription(), "metric_value": method.GetMetricValue(), "mesh_size": [4,4,3]}
+    return result, perf_counter()-started, {"optimizer_stop": method.GetOptimizerStopConditionDescription(), "metric_value": method.GetMetricValue(), "mesh_size": list(mesh), "shrink_factors": list(shrink)}

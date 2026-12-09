@@ -4,10 +4,10 @@ Dockerized CZI registration and fusion utility for ZEN/CZMAC workflows.
 
 ## Distribution
 
-The public release image is `tertiarychimp/lf4d-alignment:0.1.0`.
+The public release image is `tertiarychimp/lf4d-alignment:0.2.0`.
 
 ```powershell
-docker pull tertiarychimp/lf4d-alignment:0.1.0
+docker pull tertiarychimp/lf4d-alignment:0.2.0
 ```
 
 The installable ZEN macro and its workflow guide are packaged together at
@@ -15,9 +15,13 @@ The installable ZEN macro and its workflow guide are packaged together at
 Macro setup, NVMe staging requirements, macro installation, and use of the
 `LF4D_IMAGE` override for a later compatible image.
 
-## Current milestone
+## Release 0.2.0
 
-The repository contains the first vertical slice: versioned job manifests, CZI inspection, FFT translation estimation, array fusion, QC metrics, CZI writing, and a synthetic-data smoke workflow. The output adapter writes a valid initial single-channel Z-stack CZI; the exact ZEN display-metadata contract remains to be verified during bridge integration.
+This release adds constrained affine fitting, stricter B-spline acceptance,
+corrected overlap and slab reads, and final preblend NCC provenance. The ZEN
+launcher supports registration-channel selection, a remembered output folder,
+unfused seam review, and opening the published results in ZEN. The progress
+window reports Docker connectivity and completed durations.
 
 ## Synthetic smoke test
 
@@ -55,7 +59,7 @@ manifest last, so it is the completion marker ZEN/CZMAC should observe. Add
 
 ## Adaptive full-volume fusion
 
-The ZEN **LF4D Full Fusion** macro and `Publish-FullFusion.ps1` use the adaptive
+The ZEN **LF4D Fusion Utility** macro and `Publish-FullFusion.ps1` use the adaptive
 parallel workflow. It uses at most 80% of Docker-visible logical CPUs and 75%
 of Docker-visible available RAM, then allocates native registration threads per
 worker to avoid CPU oversubscription. `-Workers N` can lower this automatic
@@ -67,8 +71,8 @@ not interrupt the fusion job.
 ### Overlap NCC volume
 
 The slab fusion commands write `fused_ncc_qc.czi` beside the tile manifest.
-The Windows publisher saves it beside the final image with the same stem and
-an `_ncc_qc.czi` suffix. The CZI contains one true-color volume with at least
+The standalone Windows publisher can save it beside the final image with an
+`_ncc_qc.czi` suffix. ZEN uses unfused seam review as its QC image. The CZI contains one true-color volume with at least
 10× fewer samples per axis wherever the fused axis is at least 10 voxels long.
 Its voxel spacing preserves the final mosaic's physical field of view.
 
@@ -82,6 +86,30 @@ interpolation. The `overlap_qc` manifest entry records calibration and undefined
 pairs.
 
 The bands are red below 50%, orange from 50% to below 70%, yellow from 70% to
-below 90%, and green at 90% and above. The public 0.1.0 image predates this
-output. For the ZEN launcher, build an updated image and set `LF4D_IMAGE` in
-the environment ZEN inherits, or pass `-Image` to the PowerShell publisher.
+below 90%, and green at 90% and above.
+
+### Unfused seam review
+
+Pass `--write-unfused-review` to either CPU slab-fusion command or
+`-WriteUnfusedReview` to the Windows publisher. Each registered column gets
+its own calibrated CZI. Source stacks in Z order are separate channels from
+the registration channel, colored alternately red and green. Toggle two
+adjacent channels at a time in ZEN to inspect a seam.
+
+The RGB QC volume uses Pearson NCC on jointly supported, final preblend
+registration-channel voxels. The manifest records these scores and counts
+alongside registration scores, candidate decisions, and any review paths.
+An undefined final score is recorded explicitly. These features require
+a Docker image built from the updated source.
+
+### Launch fusion from ZEN
+
+Open `zen_macros/LF4D_FullFusion.czmac` in ZEN and run it with a saved CZI
+active. Select the registration channel, output folder, and worker limit.
+The launcher requests one native thread per worker. The progress window opens automatically. The output folder defaults to the last folder used. Enable **Open Fusion results when completed** to open the fused CZI and any unfused review CZIs in ZEN. The review checkbox
+exports only the selected source channel, with a separate red or green
+display channel for each aligned stack.
+
+ZEN uses `tertiarychimp/lf4d-alignment:0.2.0` by default. Set `LF4D_IMAGE`
+in ZEN's environment to select another image. The PowerShell publisher also
+takes `-OutputDirectory` directly. When omitted, it publishes beside the input.

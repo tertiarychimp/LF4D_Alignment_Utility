@@ -75,12 +75,13 @@ def fuse_czi_columns(
     max_slab_depth: int = typer.Option(16, min=1), max_workers: int | None = typer.Option(None, min=1),
     native_threads_per_worker: int | None = typer.Option(None, min=1),
     cuda_enabled: bool = typer.Option(False, "--cuda-enabled/--no-cuda-enabled"),
+    write_unfused_review: bool = typer.Option(False, "--write-unfused-review"),
 ) -> None:
     """Fuse CZI columns through the bounded slab production workflow."""
     result = run_parallel_tiles(
         input_czi, registration_channel, output, max_slab_depth=max_slab_depth, max_workers=max_workers,
         native_threads_per_worker=native_threads_per_worker, nvme_stage_root=nvme_stage_root,
-        cuda_enabled=cuda_enabled,
+        cuda_enabled=cuda_enabled, write_unfused_review=write_unfused_review,
     )
     typer.echo(json.dumps(result))
 
@@ -94,11 +95,13 @@ def fuse_czi_columns_parallel(input_czi: Path, registration_channel: int = typer
                               max_workers: int | None = typer.Option(None, min=1),
                               native_threads_per_worker: int | None = typer.Option(None, min=1),
                               nvme_stage_root: Path = typer.Option(..., "--nvme-stage-root"),
-                              cuda_enabled: bool = typer.Option(False, "--cuda-enabled/--no-cuda-enabled")) -> None:
+                              cuda_enabled: bool = typer.Option(False, "--cuda-enabled/--no-cuda-enabled"),
+                              write_unfused_review: bool = typer.Option(False, "--write-unfused-review")) -> None:
     """Fuse corrected CZI tiles with bounded Z slabs and memory-aware scheduling."""
     result = run_parallel_tiles(
         input_czi, registration_channel, output, compression_options, write_unstraightened_debug,
         max_slab_depth, max_workers, native_threads_per_worker, nvme_stage_root, cuda_enabled,
+        write_unfused_review=write_unfused_review,
     )
     typer.echo(json.dumps(result))
 

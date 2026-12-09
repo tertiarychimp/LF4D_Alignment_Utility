@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import numpy as np
 import SimpleITK as sitk
+from scipy.signal import correlate
 from pylibCZIrw import czi
 
 from lf4d_alignment import full_fusion as fusion
@@ -58,6 +59,43 @@ def candidate_translations(fixed, moving, train):
     return sorted(result, reverse=True)
 
 
+def dense_translation(fixed, moving, train, reference, spacing):
+    """Seed from the conventional FFT, then test dense coarse NCC peaks."""
+    step = 4
+    border = 16
+    z_margin = 4
+    ref = fixed[z_margin:-z_margin, border*step:-border*step:step, border*step:-border*step:step]
+    vol = moving[:, ::step, ::step].astype(np.float64)
+    support = np.broadcast_to(train[border*step:-border*step:step, border*step:-border*step:step], ref.shape)
+    count = int(support.sum())
+    centered = np.where(support, ref - ref[support].mean(), 0)
+    weights = support.astype(float)
+    ncc_num = correlate(vol, centered, mode="valid", method="fft")
+    total = correlate(vol, weights, mode="valid", method="fft")
+    squared = correlate(vol**2, weights, mode="valid", method="fft")
+    norm = np.sqrt(np.maximum(1e-12, squared - total**2 / count) * np.sum(centered**2))
+    searchable = ncc_num / norm
+    seed = phase_correlation_shift(fixed, moving, (0, 0, 0), (1, 51, 51))
+    shifts = {seed, (0, 0, 0)}
+    for _ in range(8):
+        z, y, x = map(int, np.unravel_index(searchable.argmax(), searchable.shape))
+        shifts.add((z_margin-z, (border-y)*step, (border-x)*step))
+        searchable[max(0,z-1):z+2, max(0,y-2):y+3, max(0,x-2):x+3] = -np.inf
+    base_pixels, base_support = resample_volume_and_support(
+        moving, reference, spacing, fusion._translation_from_shift(seed, spacing),
+    )
+    results = []
+    for shift in sorted(shifts):
+        tx = fusion._translation_from_shift(shift, spacing)
+        pixels, support = resample_volume_and_support(moving, reference, spacing, tx)
+        common = support & base_support & train
+        previous = fusion._ncc(fixed[common], base_pixels[common])
+        score = fusion._ncc(fixed[common], pixels[common])
+        if previous is not None and score is not None and (support & base_support).sum() >= .8 * base_support.sum():
+            results.append((score - previous, shift))
+    return sorted(results, reverse=True)
+
+
 def optimize(fixed, moving, support, train, spacing, transform, nonlinear):
     ref, mov = image(fixed, spacing), image(moving, spacing)
     method = sitk.ImageRegistrationMethod()
@@ -85,7 +123,8 @@ def register_variant(mode, left, right, dz, spacing):
     fixed, moving = left[dz:dz + depth], right[:depth]
     ref = image(fixed, spacing)
     train = training_blocks(fixed.shape)
-    proposals = candidate_translations(fixed, moving, train)
+    proposals = (dense_translation(fixed, moving, train, ref, spacing) if mode == "dense"
+                 else candidate_translations(fixed, moving, train))
     _, shift = proposals[0]
     selected = fusion._translation_from_shift(shift, spacing)
     selected_pixels, selected_support = resample_volume_and_support(moving, ref, spacing, selected)
@@ -107,7 +146,7 @@ def register_variant(mode, left, right, dz, spacing):
             selected_pixels, selected_support = pixels, support
         return accepted
 
-    if mode in {"global", "bspline"}:
+    if mode in {"global", "bspline", "dense"}:
         center = ref.TransformContinuousIndexToPhysicalPoint([(n - 1) / 2 for n in ref.GetSize()])
         for name in ("rigid", "affine"):
             if name == "rigid":
@@ -135,7 +174,7 @@ def register_variant(mode, left, right, dz, spacing):
                 stages[name]["optimizer_stop"] = stop
             except RuntimeError as error:
                 stages[name] = {"error": str(error)}
-    if mode == "bspline":
+    if mode in {"bspline", "dense"}:
         try:
             tx = sitk.BSplineTransformInitializer(ref, [3, 3, 1])
             fitted, stop = optimize(fixed, selected_pixels, selected_support, train, spacing, tx, True)
@@ -153,7 +192,8 @@ def register_variant(mode, left, right, dz, spacing):
         "overlap_shape_zyx": list(fixed.shape), "fft_seconds": perf_counter() - started,
         "selected_stage": selected_stage, "selected_ncc": selected_metrics["ncc"],
         "selected_metrics": selected_metrics, "stages": stages,
-        "translation_proposals": [{"ncc": ncc, "shift_zyx": shift} for ncc, shift in proposals[:8]],
+        "proposal_score": "gain_vs_fft" if mode == "dense" else "sampled_training_ncc",
+        "translation_proposals": [{"score": ncc, "shift_zyx": shift} for ncc, shift in proposals[:8]],
     }
 
 
@@ -195,20 +235,29 @@ def run_variant(input_czi, output, stage_root, prefix, mode):
         }
         moments = [(Moments(), Moments()) for _ in range(2)]
         with czi.create_czi(str(review), compression_options="zstd0:ExplicitLevel=1") as writer:
-            def observe(start, shape, scenes):
-                train = training_blocks(shape)
+            def observe(start, reference, scenes):
+                shape = tuple(reversed(reference.GetSize()))
                 for i, (full, held_out) in enumerate(moments):
                     if i not in scenes or i + 1 not in scenes:
                         continue
-                    a, sa = scenes[i]
-                    b, sb = scenes[i + 1]
+                    a, sa, tx, src_start, src_stop = scenes[i]
+                    b, sb, *_ = scenes[i + 1]
                     valid = sa & sb
                     full.add(a[valid], b[valid])
-                    valid &= ~train
+                    # Project the held-out blocks from the fixed source's XY
+                    # coordinates using the very same transform as its pixels.
+                    block_shape = (src_stop - src_start, 512, 512)
+                    held_in_source = np.broadcast_to(~training_blocks(block_shape), block_shape)
+                    source_mask = mask(held_in_source, spacing)
+                    source_mask.SetOrigin((0.0, 0.0, src_start * spacing[2]))
+                    held = sitk.GetArrayFromImage(sitk.Resample(
+                        source_mask, reference, tx, sitk.sitkNearestNeighbor, 0,
+                    )).astype(bool)
+                    valid &= held
                     held_out.add(a[valid], b[valid])
                 for index in names:
                     if index in scenes:
-                        image, valid = scenes[index]
+                        image, valid, *_ = scenes[index]
                         planes = np.where(valid, image, 0)
                         if np.issubdtype(dtype, np.integer):
                             limits = np.iinfo(dtype)
@@ -250,15 +299,16 @@ def run_variant(input_czi, output, stage_root, prefix, mode):
                     assert plane.shape[:2] == expected_shape[1:]
                     if artifact == qc:
                         assert plane.shape[-1] == 3
+        result = {"test": prefix, "mode": mode, "fused_shape_zyx": shape,
+                  "qc_shape_zyx": qc_meta["shape_zyx"], "seams": seams,
+                  "elapsed_seconds": perf_counter() - started}
+        report = json.dumps(result, indent=2, allow_nan=False) + "\n"
         output.mkdir(parents=True, exist_ok=True)
         for artifact in (fused, review, qc):
             with artifact.open("rb") as source, (output / artifact.name).open("xb") as destination:
                 shutil.copyfileobj(source, destination)
-        result = {"test": prefix, "mode": mode, "fused_shape_zyx": shape,
-                  "qc_shape_zyx": qc_meta["shape_zyx"], "seams": seams,
-                  "elapsed_seconds": perf_counter() - started}
         with (output / f"{prefix}_results.json").open("x", encoding="utf-8") as handle:
-            json.dump(result, handle, indent=2, allow_nan=False)
+            handle.write(report)
         print(prefix, [(p["zen_pair"], p["ncc"], p["held_out"]["ncc"]) for p in seams], flush=True)
         return result
 
@@ -268,19 +318,22 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--stage-root", required=True, type=Path)
-    parser.add_argument("--baseline-only", action="store_true")
+    parser.add_argument("--mode", choices=["baseline", "translation", "global", "bspline", "dense"], action="append")
+    parser.add_argument("--start-number", type=int)
     args = parser.parse_args()
     numbers = [int(match[1]) for p in args.output.glob("test*")
                if (match := re.match(r"test(\d+)_", p.name))]
-    number = max(numbers, default=0) + 1
+    number = args.start_number or max(numbers, default=0) + 1
+    if number <= max(numbers, default=0):
+        parser.error("Start number must exceed the existing test numbers.")
     source, _ = fusion.prepare_nvme_stage(args.source, args.stage_root)
-    modes = ["baseline"] if args.baseline_only else ["baseline", "translation", "global", "bspline"]
+    modes = args.mode or ["baseline", "translation", "global", "bspline"]
     results = []
     for index, mode in enumerate(modes, number):
         results.append(run_variant(source, args.output, args.stage_root, f"test{index}_{mode}", mode))
-    if not args.baseline_only:
+    if not args.mode:
         winner = max(results, key=lambda result: min(
-            p["held_out"]["ncc"] if p["held_out"]["ncc"] is not None else -1 for p in result["seams"]
+            p["ncc"] if p["ncc"] is not None else -1 for p in result["seams"]
         ))
         run_variant(source, args.output, args.stage_root, f"test{number + len(modes)}_repeat_{winner['mode']}", winner["mode"])
 

@@ -6,7 +6,7 @@ import json
 import os
 import multiprocessing as mp
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter, sleep
@@ -27,10 +27,11 @@ from .czi import (
     write_single_tile_slabs_czi,
 )
 from .grouping import group_scenes
-from .registration import phase_correlation_shift
+from .registration import phase_correlation_peaks
 from .progress import timestamp_fields, write_overview, write_progress
 from .resources import choose_worker_allocation
-from .overlap_qc import overlap_recorder, write_overlap_qc
+from .overlap_qc import PreblendNcc, overlap_recorder, write_overlap_qc
+from .overlap_review import review_writer
 from .staging import prepare_nvme_stage
 from .overlap_refinement import (
     affine_ncc, affine_plausible, bspline_mi, compose, image,
@@ -78,7 +79,8 @@ def _transform_record(transform: sitk.Transform) -> dict:
 
 
 def _pair_shift(
-    left: np.ndarray, right: np.ndarray, dz: int, spacing: tuple[float, float, float]
+    left: np.ndarray, right: np.ndarray, dz: int, spacing: tuple[float, float, float],
+    *, capture_fallback=None,
 ) -> tuple[tuple[int, int, int], sitk.Transform, dict]:
     """FFT on metadata overlap only; dz is right origin relative to left."""
     if dz <= 0 or dz >= left.shape[0]:
@@ -86,107 +88,128 @@ def _pair_shift(
     depth = min(left.shape[0] - dz, right.shape[0])
     if depth == 0:
         raise ValueError("Adjacent scenes have no shared Z planes.")
-    fixed, moving = left[dz:dz + depth], right[:depth]
+    fixed, moving = left[dz:dz + depth], right
+    nominal_moving = moving[:depth]
     limits = (max(1, round(depth * .06)), max(1, round(fixed.shape[1] * .10)), max(1, round(fixed.shape[2] * .10)))
     started = perf_counter()
-    residual = phase_correlation_shift(fixed, moving, (0, 0, 0), limits)
+    fft_peaks = phase_correlation_peaks(fixed, nominal_moving, (0, 0, 0), limits)
     fft_seconds = perf_counter() - started
-    fft_transform = _translation_from_shift(residual, spacing)
     reference = image(fixed, spacing)
-    selected_arrays = resample_volume_and_support(moving, reference, spacing, fft_transform)
-    aligned, valid = selected_arrays
-    fft_ncc = _ncc(fixed[valid], aligned[valid])
+    shifts = list(dict.fromkeys(
+        shift for shift in [*fft_peaks, (0, 0, 0)]
+        if all(abs(delta) < size for delta, size in zip(shift, fixed.shape))
+    ))
+    ranking_mask = np.ones(fixed.shape, dtype=bool)
+    for shift in shifts:
+        for axis, delta in enumerate(shift):
+            if delta:
+                bounds = [slice(None)] * 3
+                stop = min(fixed.shape[axis], moving.shape[axis] + delta)
+                start = max(0, delta)
+                bounds[axis] = slice(0, start)
+                ranking_mask[tuple(bounds)] = False
+                bounds[axis] = slice(stop, None)
+                ranking_mask[tuple(bounds)] = False
+    ranked = []
+    for shift in shifts:
+        tx = _translation_from_shift(shift, spacing)
+        aligned, support = resample_volume_and_support(moving, reference, spacing, tx)
+        ranked.append((shift, _ncc(fixed[ranking_mask], aligned[ranking_mask]),
+                       _ncc(fixed[support], aligned[support]), int(support.sum())))
+    fft_shift, _, fft_ncc, fft_count = ranked[0]
+    ranked.sort(key=lambda row: row[1] if row[1] is not None else -np.inf, reverse=True)
+    residual, _, selected_ncc, _ = ranked[0]
+    selected_transform = _translation_from_shift(residual, spacing)
+    selected_arrays = resample_volume_and_support(moving, reference, spacing, selected_transform)
+    selected_stage = "bounded_fft" if residual != (0, 0, 0) else "metadata_translation"
     details = {
-        "metadata_ncc": _ncc(fixed, moving),
-        "bounded_fft_ncc": fft_ncc,
-        "overlap_shape_zyx": list(fixed.shape),
-        "fft_limit_zyx": list(limits),
-        "fft_seconds": fft_seconds,
-        "bounded_fft_valid_voxels": int(valid.sum()),
-        "bounded_fft_transform": _transform_record(fft_transform),
+        "metadata_ncc": _ncc(fixed, nominal_moving), "bounded_fft_ncc": fft_ncc,
+        "overlap_shape_zyx": list(fixed.shape), "fft_limit_zyx": list(limits), "fft_seconds": fft_seconds,
+        "bounded_fft_valid_voxels": fft_count,
+        "bounded_fft_transform": _transform_record(_translation_from_shift(fft_shift, spacing)),
+        "translation_ranking_voxels": int(ranking_mask.sum()),
+        "translation_candidates": [{"shift_zyx": list(shift), "common_ncc": score,
+                                    "own_support_ncc": own, "valid_voxels": count, "retained": i == 0}
+                                   for i, (shift, score, own, count) in enumerate(ranked)],
     }
-    # The refinement decisions are evaluated only inside this metadata overlap.
-    # Full-volume affine/B-spline resampling consumes the accepted transforms in
-    # the next composition stage; retain every metric for auditability now.
-    selected_ncc, selected_transform, selected_stage = fft_ncc, fft_transform, "bounded_fft"
-    local_displacement: sitk.Transform | None = None
-    if fft_ncc is None or fft_ncc < 0.95:
-        if fft_ncc is None or fft_ncc < 0.50:
+    enter_crop = _translation_from_shift((dz, 0, 0), spacing)
+    local_displacement = None
+    if selected_ncc is None or selected_ncc < 0.95:
+        trials = []
+        best = None
+        for seed, *_ in ranked[:2]:
+            trial = {"seed_shift_zyx": list(seed), "accepted": False}
+            trials.append(trial)
             try:
-                affine, seconds, info = affine_ncc(fixed, moving, spacing, residual)
-                affine_arrays = resample_volume_and_support(moving, reference, spacing, affine)
-                prior_ncc, affine_ncc_value, valid_count = _compare_on_shared_support(
-                    fixed, selected_arrays, affine_arrays,
-                )
-                plausible, plausibility = affine_plausible(affine)
-                affine_accepted = plausible and _improves_ncc(prior_ncc, affine_ncc_value)
-                details["global_affine"] = {"ncc": affine_ncc_value, "initializer_ncc": prior_ncc,
-                                            "comparison_valid_voxels": valid_count, "accepted": affine_accepted, "plausible": plausible,
-                                            "seconds": seconds, "plausibility": plausibility,
-                                            "transform": _transform_record(affine), **info}
-                if affine_accepted:
-                    selected_ncc, selected_transform, selected_stage = affine_ncc_value, affine, "global_affine"
-                    selected_arrays = affine_arrays
-                del affine_arrays
+                affine, seconds, info = affine_ncc(fixed, moving, spacing, seed)
+                plausible, physical = affine_plausible(affine)
+                arrays = resample_volume_and_support(moving, reference, spacing, affine)
+                prior, score, count = _compare_on_shared_support(fixed, selected_arrays, arrays)
+                coverage = count / max(1, int(selected_arrays[1].sum()))
+                eligible = plausible and _accept_refinement(prior, score, coverage)
+                trial.update(info, initializer_ncc=prior, ncc=score, comparison_valid_voxels=count,
+                             retained_support_fraction=coverage, plausible=plausible, plausibility=physical,
+                             seconds=seconds, transform=_transform_record(affine), eligible=eligible)
+                gain = score - prior if score is not None and prior is not None else -np.inf
+                if eligible and (best is None or gain > best[0]):
+                    best = (gain, affine, arrays, trial)
             except RuntimeError as error:
-                # Small synthetic overlaps and genuinely thin acquisitions may
-                # not satisfy ITK's multi-resolution smoothing support.  This
-                # is a rejected candidate, never a reason to discard FFT.
-                details["global_affine"] = {"accepted": False, "skipped": "optimizer cannot support overlap dimensions",
-                                            "error": str(error)}
+                trial["error"] = str(error)
+        details["affine_trials"] = trials
+        if best is not None:
+            _, selected_transform, selected_arrays, decision = best
+            decision["accepted"] = True
+            selected_ncc, selected_stage = decision["ncc"], "global_affine"
         else:
-            details["global_affine"] = {"skipped": "FFT NCC >= 0.50"}
-        # B-spline is always initialized from the selected prior result.  The
-        # transform is retained only after a strict valid-overlap NCC gain.
-        if selected_ncc is None or selected_ncc < 0.95:
-            prior, prior_support = selected_arrays
-            margin = max(1, round(fixed.shape[0] * .10))
-            support_fraction = float(prior_support.mean())
-            if support_fraction <= 0.01:
-                details["local_bspline"] = {"accepted": False, "skipped": "initializer has insufficient valid overlap",
-                                             "valid_support_fraction": support_fraction}
-            else:
-                try:
-                    bspline, seconds, info = bspline_mi(fixed, prior, prior_support, spacing)
-                    bspline_candidate = compose(selected_transform, bspline)
-                    bspline_arrays = resample_volume_and_support(moving, reference, spacing, bspline_candidate)
-                    prior_ncc, bspline_ncc, valid_count = _compare_on_shared_support(
-                        fixed, selected_arrays, bspline_arrays,
-                    )
-                    del bspline_arrays
-                    accepted = _improves_ncc(prior_ncc, bspline_ncc)
-                    details["local_bspline"] = {"ncc": bspline_ncc, "initializer_ncc": prior_ncc,
-                                                 "comparison_valid_voxels": valid_count, "accepted": accepted, "seconds": seconds,
-                                                 "valid_support_fraction": support_fraction,
-                                                 "taper": {"support_z_start": dz, "support_z_stop": dz + fixed.shape[0] - 1,
-                                                           "transition_margin_z_planes": margin}, **info}
-                    details["local_bspline"]["transform"] = _transform_record(bspline)
-                    if accepted:
-                        local = tapered_bspline_displacement(bspline, left, spacing, (dz, 0, 0), fixed.shape[0], margin)
-                        local_displacement, selected_ncc, selected_stage = local, bspline_ncc, "local_bspline"
-                except RuntimeError as error:
-                    details["local_bspline"] = {"accepted": False, "skipped": "optimizer could not establish valid overlap",
-                                                 "valid_support_fraction": support_fraction, "error": str(error)}
+            decision = trials[0]
+        details["global_affine"] = dict(decision)
+
+    fallback_stage, fallback_ncc = selected_stage, selected_ncc
+    if selected_ncc is None or selected_ncc < 0.95:
+        prior, prior_support = selected_arrays
+        trial = {"accepted": False, "valid_support_fraction": float(prior_support.mean())}
+        details["local_bspline"] = trial
+        if trial["valid_support_fraction"] <= .01:
+            trial["skipped"] = "initializer has insufficient valid overlap"
+        else:
+            try:
+                bspline, seconds, info = bspline_mi(fixed, prior, prior_support, spacing)
+                margin = max(1, round(depth * .10))
+                local = tapered_bspline_displacement(bspline, left, spacing, (dz, 0, 0), depth, margin)
+                jacobian = sitk.DisplacementFieldJacobianDeterminant(local.GetDisplacementField())
+                min_jacobian = float(sitk.GetArrayViewFromImage(jacobian).min())
+                to_left = _translation_from_shift((-dz, 0, 0), spacing)
+                tapered = compose(selected_transform, compose(enter_crop, compose(local, to_left)))
+                arrays = resample_volume_and_support(moving, reference, spacing, tapered)
+                prior_ncc, score, count = _compare_on_shared_support(fixed, selected_arrays, arrays)
+                coverage = count / max(1, int(prior_support.sum()))
+                accepted = _accept_refinement(prior_ncc, score, coverage, min_jacobian)
+                trial.update(info, ncc=score, initializer_ncc=prior_ncc, comparison_valid_voxels=count,
+                             retained_support_fraction=coverage, min_tapered_jacobian=min_jacobian,
+                             accepted=accepted, seconds=seconds, transform=_transform_record(bspline),
+                             taper={"support_z_start": dz, "support_z_stop": dz + depth - 1,
+                                    "transition_margin_z_planes": margin})
+                if accepted:
+                    local_displacement, selected_ncc, selected_stage = local, score, "local_bspline"
+            except RuntimeError as error:
+                trial["error"] = str(error)
     details["selected_stage"] = selected_stage
     details["selected_ncc"] = selected_ncc
-    # Pair transform maps a coordinate in the complete left source volume to
-    # a coordinate in the complete right source volume.  The crop origin is
-    # encoded by translating into/out of the fixed overlap coordinate frame.
-    crop_xyz = (0.0, 0.0, dz * spacing[2])
-    enter_crop = sitk.TranslationTransform(3, tuple(-v for v in crop_xyz))
-    # The moving crop begins at index zero in the right scene, so no output
-    # translation is needed after the crop-frame transform.
-    pair_transform: sitk.Transform = compose(selected_transform, enter_crop)
+    pair_transform = compose(selected_transform, enter_crop)
     if local_displacement is not None:
-        # Local displacement receives complete-left-scene coordinates.  It
-        # must therefore run before the transition into the fixed crop frame.
+        if capture_fallback is not None:
+            capture_fallback(pair_transform, fallback_stage, fallback_ncc)
         pair_transform = compose(pair_transform, local_displacement)
     return (dz + residual[0], residual[1], residual[2]), pair_transform, details
 
 
+def _accept_refinement(incumbent, candidate, coverage, min_jacobian=1.0) -> bool:
+    return coverage >= .90 and min_jacobian > 0 and _improves_ncc(incumbent, candidate)
+
+
 def _registration_overlap_slabs(
     path: Path, left_scene: int, right_scene: int, channel: int, metadata_dz: int,
-    overlap_halo: int = 5,
+    overlap_halo: int = 5, *, moving_tail_halo: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, int, int, int]:
     """Read only the metadata overlap and its bounded Z halo for registration."""
     left_depth, _, _ = scene_shape_zyx(path, left_scene, channel)
@@ -197,7 +220,7 @@ def _registration_overlap_slabs(
     left_start = max(0, metadata_dz - overlap_halo)
     left_stop = min(left_depth, overlap_stop + overlap_halo)
     right_start = max(0, left_start - metadata_dz)
-    right_stop = min(right_depth, left_stop - metadata_dz)
+    right_stop = min(right_depth, left_stop - metadata_dz + moving_tail_halo)
     # At the start of the right stack the leading halo is clipped, so the
     # two reads can have unequal lengths. Pair registration crops them after
     # removing their metadata offset, preserving the entire nominal overlap.
@@ -281,22 +304,23 @@ def _reference_slab(reference: sitk.Image, start: int, stop: int) -> sitk.Image:
     return sitk.RegionOfInterest(reference, [reference.GetSize()[0], reference.GetSize()[1], stop - start], [0, 0, start])
 
 
-def _source_z_bounds(
-    transform: sitk.Transform, reference: sitk.Image, source_depth: int,
-    spacing: tuple[float, float, float], halo: int = 1,
-) -> tuple[int, int]:
-    """Conservatively bound source Z planes contributing to one output slab."""
-    size = reference.GetSize()
-    points = [
-        reference.TransformIndexToPhysicalPoint((x, y, z))
-        for x in (0, size[0] - 1) for y in (0, size[1] - 1) for z in (0, size[2] - 1)
-    ]
-    source_z = [transform.TransformPoint(point)[2] / spacing[2] for point in points]
-    start = max(0, int(np.floor(min(source_z))) - halo)
-    stop = min(source_depth, int(np.ceil(max(source_z))) + halo + 1)
-    if stop <= start:
-        return 0, 0
-    return start, stop
+def _slab_displacement(transform: sitk.Transform, reference: sitk.Image) -> sitk.Image:
+    return sitk.TransformToDisplacementField(
+        transform, sitk.sitkVectorFloat64, reference.GetSize(), reference.GetOrigin(),
+        reference.GetSpacing(), reference.GetDirection(),
+    )
+
+
+def _source_z_bounds(field: sitk.Image, source_depth: int, source_z_spacing: float,
+                     halo: int = 1) -> tuple[int, int]:
+    """Bound every warped voxel in the output slab, including interior extrema."""
+    sz = field.GetSpacing()[2]
+    output_z = field.GetOrigin()[2] + np.arange(field.GetSize()[2]) * sz
+    displacement_z = sitk.GetArrayViewFromImage(field)[..., 2]
+    source_z = (output_z[:, None, None] + displacement_z) / source_z_spacing
+    start = max(0, int(np.floor(source_z.min())) - halo)
+    stop = min(source_depth, int(np.ceil(source_z.max())) + halo + 1)
+    return (start, stop) if stop > start else (0, 0)
 
 
 def _slab_source_image(volume: np.ndarray, z_start: int, spacing: tuple[float, float, float]) -> sitk.Image:
@@ -309,6 +333,7 @@ def _slab_source_image(volume: np.ndarray, z_start: int, spacing: tuple[float, f
 def _source_slab_geometry(
     source_shape_zyx: tuple[int, int, int], source_z_start: int, source_z_stop: int,
     reference: sitk.Image, spacing: tuple[float, float, float], transform: sitk.Transform,
+    field: sitk.Image | None = None,
 ) -> tuple[sitk.Transform, np.ndarray, np.ndarray]:
     """Build shared output→source geometry, support, and Z-edge weights once.
 
@@ -325,9 +350,8 @@ def _source_slab_geometry(
     # SimpleITK's DisplacementFieldTransform currently accepts VectorFloat64
     # fields.  It remains one bounded slab field shared by all channels, and
     # we retain a float32 NumPy view only for the confidence calculation.
-    field = sitk.TransformToDisplacementField(
-        transform, sitk.sitkVectorFloat64, reference.GetSize(), reference.GetOrigin(), reference.GetSpacing(), reference.GetDirection()
-    )
+    if field is None:
+        field = _slab_displacement(transform, reference)
     displacement = sitk.GetArrayFromImage(field).astype(np.float32, copy=False)
     output_z = reference.GetOrigin()[2] + np.arange(reference.GetSize()[2], dtype=np.float32) * spacing[2]
     mapped_source_z = (output_z[:, None, None] + displacement[..., 2]) / spacing[2]
@@ -393,8 +417,9 @@ def _resample_source_slab_cuda(
 def _fuse_output_slab_cuda(
     input_czi: Path, ids: list[int], source_shapes: list[tuple[int, int, int]],
     transforms: list[sitk.Transform], channels_by_scene: dict[int, list[int]],
-    available: list[int], source_dtype: np.dtype, source_z_bounds, slab_reference: sitk.Image,
+    available: list[int], source_dtype: np.dtype, slab_reference: sitk.Image,
     spacing: tuple[float, float, float], read_stats: dict, record_support=None,
+    record_preblend=None, registration_channel: int | None = None,
 ) -> dict[int, np.ndarray]:
     """Fuse one output slab entirely on CUDA and download only final channels.
 
@@ -417,24 +442,20 @@ def _fuse_output_slab_cuda(
     weights = {channel: cp.zeros(shape, dtype=cp.float32) for channel in available}
     try:
         for index, (scene, source_shape, transform) in enumerate(zip(ids, source_shapes, transforms)):
-            source_start, source_stop = source_z_bounds(transform, slab_reference, source_shape[0], spacing)
+            field = _slab_displacement(transform, slab_reference)
+            source_start, source_stop = _source_z_bounds(field, source_shape[0], sz)
             if source_stop <= source_start:
                 continue
             # Retain the existing production support/weight contract.  Its
             # small output-grid array is uploaded once and reused for all
             # channels of this scene.
             _, valid, cpu_weight = _source_slab_geometry(
-                source_shape, source_start, source_stop, slab_reference, spacing, transform
+                source_shape, source_start, source_stop, slab_reference, spacing, transform, field
             )
             if record_support is not None:
                 record_support(index, valid)
-            del valid
             weight = cp.asarray(cpu_weight)
-            field = sitk.TransformToDisplacementField(
-                transform, sitk.sitkVectorFloat32, slab_reference.GetSize(), slab_reference.GetOrigin(),
-                slab_reference.GetSpacing(), slab_reference.GetDirection(),
-            )
-            displacement = cp.asarray(sitk.GetArrayFromImage(field))
+            displacement = cp.asarray(sitk.GetArrayViewFromImage(field), dtype=cp.float32)
             zc = (origin[2] + zz * sz + displacement[..., 2]) / sz - source_start
             yc = (origin[1] + yy * sy + displacement[..., 1]) / sy
             xc = (origin[0] + xx * sx + displacement[..., 0]) / sx
@@ -444,10 +465,12 @@ def _fuse_output_slab_cuda(
                 read_stats["calls"] += 1; read_stats["bytes"] += pixels.nbytes
                 source = cp.asarray(pixels.astype(np.float32, copy=False))
                 sampled = map_coordinates(source, coordinates, order=1, mode="constant", cval=0.0)
+                if record_preblend is not None and channel == registration_channel:
+                    record_preblend(index, cp.asnumpy(sampled), valid)
                 totals[channel] += sampled * weight
                 weights[channel] += weight
                 del pixels, source, sampled
-            del cpu_weight, weight, field, displacement, zc, yc, xc, coordinates
+            del cpu_weight, valid, weight, field, displacement, zc, yc, xc, coordinates
         completed: dict[int, np.ndarray] = {}
         for channel in available:
             fused = cp.asnumpy(totals[channel] / cp.maximum(weights[channel], np.finfo(np.float32).eps))
@@ -646,15 +669,47 @@ def _fuse_one_column(input_name: str, registration_channel: int, spacing: tuple[
         raise
 
 
+def _validate_final_bspline(
+    input_czi, registration_channel, pair_ids, shapes, transforms, reference, spacing, slab_depth,
+):
+    """Score the applied warp and its incumbent on the same preblend grid."""
+    metrics = PreblendNcc(2)
+    incumbent_count = 0
+    for start in range(0, reference.GetSize()[2], slab_depth):
+        slab = _reference_slab(reference, start, min(start + slab_depth, reference.GetSize()[2]))
+        rendered = []
+        for source, shape, transform in zip(
+            (pair_ids[0], pair_ids[1], pair_ids[1]), (shapes[0], shapes[1], shapes[1]), transforms
+        ):
+            field = _slab_displacement(transform, slab)
+            first, last = _source_z_bounds(field, shape[0], spacing[2])
+            if last <= first:
+                break
+            sampled, valid, _ = _source_slab_geometry(shape, first, last, slab, spacing, transform, field)
+            pixels = read_scene_slab(input_czi, source, registration_channel, first, last)
+            rendered.append((_resample_source_slab(pixels, first, slab, spacing, sampled), valid))
+        if len(rendered) >= 2:
+            incumbent = rendered[0][1] & rendered[1][1]
+            incumbent_count += int(incumbent.sum())
+            if len(rendered) == 3:
+                common = incumbent & rendered[2][1]
+                metrics.add(0, rendered[0][0], rendered[1][0], common)
+                metrics.add(1, rendered[0][0], rendered[2][0], common)
+    (prior, count), (candidate, _) = metrics.results()
+    coverage = count / max(1, incumbent_count)
+    return {"initializer_ncc": prior, "candidate_ncc": candidate, "shared_voxels": count,
+            "retained_support_fraction": coverage, "accepted": _accept_refinement(prior, candidate, coverage)}
+
+
 def _fuse_one_column_slabbed(
     input_name: str, registration_channel: int, spacing: tuple[float, float, float], group, group_id: int,
     tile_path: str, compression_options: str, thread_count: int, progress_dir: str, slab_depth: int,
     cuda_enabled: bool = False, cuda_lock=None, qc_scratch: str | None = None,
-    review_slab=None,
+    review_slab=None, review_path: str | None = None,
 ) -> dict:
     """Memory-bounded production worker: overlap registration then all-channel Z slabs."""
     _configure_worker_threads(thread_count)
-    if review_slab is not None and cuda_enabled:
+    if (review_slab is not None or review_path is not None) and cuda_enabled:
         raise ValueError("Unfused review currently requires CPU slab resampling.")
     input_czi, progress = Path(input_name), Path(progress_dir)
     ids = [item.scene for item in group]
@@ -677,21 +732,31 @@ def _fuse_one_column_slabbed(
         origins = [np.zeros(3, dtype=int)]
         source_transforms: list[sitk.Transform] = [sitk.Transform(3, sitk.sitkIdentity)]
         pair_records: list[dict] = []
+        pair_transforms = []
+        fallbacks = []
         write_progress(progress, group_id, status="processing", worker_id=os.getpid(), thread_count=thread_count,
                        stage="overlap-only registration", scene_ids=ids)
         for left, right in zip(group, group[1:]):
             dz = round((right.z_um - left.z_um) / spacing[2])
             read_started = perf_counter()
             left_crop, right_crop, left_start, right_start, crop_dz = _registration_overlap_slabs(
-                input_czi, left.scene, right.scene, registration_channel, dz
+                input_czi, left.scene, right.scene, registration_channel, dz,
+                moving_tail_halo=5 if qc_scratch is not None and review_slab is None else 0,
             )
             read_stats["calls"] += 2; read_stats["registration_calls"] += 2
             read_stats["bytes"] += left_crop.nbytes + right_crop.nbytes
             read_stats["registration_bytes"] += left_crop.nbytes + right_crop.nbytes
-            shift, crop_transform, qc = _pair_shift(left_crop, right_crop, crop_dz, spacing)
+            fallback = []
+
+            def capture(transform, stage, ncc):
+                fallback.append((_lift_crop_pair_transform(transform, left_start, right_start, spacing), stage, ncc))
+
+            ranking_options = {"capture_fallback": capture} if qc_scratch is not None and review_slab is None else {}
+            shift, crop_transform, qc = _pair_shift(left_crop, right_crop, crop_dz, spacing, **ranking_options)
             pair_transform = _lift_crop_pair_transform(crop_transform, left_start, right_start, spacing)
             origins.append(origins[-1] + np.asarray((dz + (shift[0] - crop_dz), shift[1], shift[2])))
-            source_transforms.append(compose(pair_transform, source_transforms[-1]))
+            pair_transforms.append(pair_transform)
+            fallbacks.append(fallback[0] if fallback else None)
             pair_records.append({
                 "left": left.scene, "right": right.scene, "metadata_overlap_z_planes": qc["overlap_shape_zyx"][0],
                 "registration_slab_left_zyx": [left_start, left_crop.shape[0], left_crop.shape[1], left_crop.shape[2]],
@@ -701,18 +766,36 @@ def _fuse_one_column_slabbed(
             del left_crop, right_crop
             sample_rss("registration_pair_released")
         lean, drift, straightened = _lean_correction(origins, spacing)
-        if straightened:
-            source_transforms = [compose(transform, lean) for transform in source_transforms]
         source_shapes = [scene_shape_zyx(input_czi, scene, registration_channel) for scene in ids]
         output_dtype = source_pixel_dtype(input_czi)
         output_origins = _straighten_origins(origins)[0] if straightened else origins
         reference_started = perf_counter()
         reference = _reference_grid_from_shapes(source_shapes, output_origins, spacing, pad_xy=2)
         reference_seconds = perf_counter() - reference_started
+        if straightened:
+            source_transforms[0] = lean
+        for index, (transform, fallback) in enumerate(zip(pair_transforms, fallbacks)):
+            fixed_transform = source_transforms[-1]
+            selected = compose(transform, fixed_transform)
+            if fallback is not None:
+                incumbent, stage, score = fallback
+                incumbent = compose(incumbent, fixed_transform)
+                gate = _validate_final_bspline(
+                    input_czi, registration_channel, ids[index:index + 2], source_shapes[index:index + 2],
+                    (fixed_transform, incumbent, selected), reference, spacing, slab_depth,
+                )
+                pair_records[index]["local_bspline"]["final_preblend_check"] = gate
+                if not gate["accepted"]:
+                    selected = incumbent
+                    pair_records[index].update(selected_stage=stage, selected_ncc=score)
+                    pair_records[index]["local_bspline"]["accepted"] = False
+            source_transforms.append(selected)
         available = sorted(set().union(*(set(channels_by_scene[scene]) for scene in ids)))
         identities = channel_identities(input_czi, available)
         output_shape = tuple(reversed(reference.GetSize()))
         array_metrics: list[dict] = []
+        pair_metrics = PreblendNcc(len(pair_records)) if qc_scratch is not None else None
+        production_review = None
 
         def fused_slabs():
             stream_context = (
@@ -723,12 +806,14 @@ def _fuse_one_column_slabbed(
                 for start in range(0, output_shape[0], slab_depth):
                     stop = min(output_shape[0], start + slab_depth)
                     record_support = overlap_recorder(stream, start) if stream else None
+                    record_preblend = pair_metrics.new_slab() if pair_metrics is not None else None
                     slab_reference = _reference_slab(reference, start, stop)
                     slab_shape = (stop - start, output_shape[1], output_shape[2])
                     if cuda_enabled:
                         completed = _fuse_output_slab_cuda(
                             input_czi, ids, source_shapes, source_transforms, channels_by_scene, available,
-                            output_dtype, _source_z_bounds, slab_reference, spacing, read_stats, record_support,
+                            output_dtype, slab_reference, spacing, read_stats, record_support,
+                            record_preblend, registration_channel,
                         )
                         array_metrics.append({"kind": "cuda_output_slab", "z_start": start,
                                               "shape_zyx": list(slab_shape),
@@ -741,11 +826,12 @@ def _fuse_one_column_slabbed(
                     totals = {channel: np.zeros(slab_shape, dtype=np.float32) for channel in available}
                     weights = {channel: np.zeros(slab_shape, dtype=np.float32) for channel in available}
                     for index, (scene, shape, transform) in enumerate(zip(ids, source_shapes, source_transforms)):
-                        source_start, source_stop = _source_z_bounds(transform, slab_reference, shape[0], spacing)
+                        field = _slab_displacement(transform, slab_reference)
+                        source_start, source_stop = _source_z_bounds(field, shape[0], spacing[2])
                         if source_stop <= source_start:
                             continue
                         sampled_transform, valid, source_weight = _source_slab_geometry(
-                            shape, source_start, source_stop, slab_reference, spacing, transform
+                            shape, source_start, source_stop, slab_reference, spacing, transform, field
                         )
                         if record_support is not None:
                             record_support(index, valid)
@@ -757,17 +843,22 @@ def _fuse_one_column_slabbed(
                                 if cuda_enabled else
                                 _resample_source_slab(pixels, source_start, slab_reference, spacing, sampled_transform)
                             )
-                            if review_slab is not None and channel == registration_channel:
-                                review_sources[index] = (aligned, valid)
+                            if channel == registration_channel:
+                                if record_preblend is not None:
+                                    record_preblend(index, aligned, valid)
+                                if review_slab is not None or production_review is not None:
+                                    review_sources[index] = (aligned, valid, sampled_transform, source_start, source_stop)
                             totals[channel] += aligned * source_weight
                             weights[channel] += source_weight
                             array_metrics.append({"kind": "source_channel_slab", "scene": scene, "channel": channel,
                                                   "shape_zyx": list(pixels.shape), "bytes": int(pixels.nbytes)})
                             del pixels, aligned
-                        del sampled_transform, valid, source_weight
+                        del sampled_transform, valid, source_weight, field
                     del record_support
                     if review_slab is not None:
-                        review_slab(start, slab_shape, review_sources)
+                        review_slab(start, slab_reference, review_sources)
+                    if production_review is not None:
+                        production_review(start, slab_shape, review_sources)
                     del review_sources
                     completed: dict[int, np.ndarray] = {}
                     for channel in available:
@@ -787,26 +878,28 @@ def _fuse_one_column_slabbed(
         write_progress(progress, group_id, status="processing", worker_id=os.getpid(), thread_count=thread_count,
                        stage=fusion_stage, scene_ids=ids)
         write_started = perf_counter()
-        # One device owner at a time prevents nine worker processes from each
-        # retaining a multi-gigabyte CUDA context. Registration remains fully
-        # parallel; only the streaming resample/write section is serialized.
-        if cuda_enabled and cuda_lock is not None:
-            with cuda_lock:
-                writer = write_single_tile_slabs_czi(
-                    Path(tile_path), fused_slabs(), spacing, (group[0].x_um, group[0].y_um, group[0].z_um),
-                    identities, output_shape, compression_options, output_dtype,
-                )
-        else:
-            writer = write_single_tile_slabs_czi(
-                Path(tile_path), fused_slabs(), spacing, (group[0].x_um, group[0].y_um, group[0].z_um),
-                identities, output_shape, compression_options, output_dtype,
-            )
         fused_grid_origin_xyz_um = tuple(float(value) for value in reference.GetOrigin())
         source_anchor_xyz_um = (float(group[0].x_um), float(group[0].y_um), float(group[0].z_um))
+        absolute_origin = tuple(anchor + local for anchor, local in zip(source_anchor_xyz_um, fused_grid_origin_xyz_um))
+        with ExitStack() as stack:
+            if review_path is not None:
+                production_review = stack.enter_context(review_writer(
+                    Path(review_path), ids, spacing, absolute_origin, output_dtype, compression_options,
+                ))
+            if cuda_enabled and cuda_lock is not None:
+                stack.enter_context(cuda_lock)
+            writer = write_single_tile_slabs_czi(
+                Path(tile_path), fused_slabs(), spacing, source_anchor_xyz_um,
+                identities, output_shape, compression_options, output_dtype,
+            )
+        if pair_metrics is not None:
+            for pair, (score, count) in zip(pair_records, pair_metrics.results()):
+                pair["final_preblend_ncc"] = score
+                pair["final_preblend_valid_voxels"] = count
         result = {
             "tile": group_id, "tile_file": tile_path, "scenes": ids, "pairs": pair_records,
             "source_anchor_xyz_um": source_anchor_xyz_um, "fused_grid_origin_xyz_um": fused_grid_origin_xyz_um,
-            "absolute_origin_xyz_um": tuple(anchor + local for anchor, local in zip(source_anchor_xyz_um, fused_grid_origin_xyz_um)),
+            "absolute_origin_xyz_um": absolute_origin, "review_file": review_path,
             "fused_shape_zyx": list(output_shape), "straightened": straightened, "midpoint_drift_pixels": drift,
             "available_channels": available, "slab_depth": slab_depth, "reference_grid_seconds": reference_seconds,
             "tile_write_seconds": perf_counter() - write_started, "writer": writer, "major_arrays": array_metrics,
@@ -910,8 +1003,11 @@ def run_parallel_tiles(input_czi: Path, registration_channel: int, output: Path,
                        compression_options: str = "zstd0:ExplicitLevel=1", write_unstraightened_debug: bool = False,
                        max_slab_depth: int = 16, max_workers: int | None = None,
                        native_threads_per_worker: int | None = None,
-                       nvme_stage_root: Path | None = None, cuda_enabled: bool = False) -> dict:
+                       nvme_stage_root: Path | None = None, cuda_enabled: bool = False,
+                       write_unfused_review: bool = False) -> dict:
     """Fuse columns using bounded output slabs and a memory-aware worker pool."""
+    if write_unfused_review and cuda_enabled:
+        raise ValueError("Unfused review currently requires CPU slab resampling.")
     if max_slab_depth < 1:
         raise ValueError("max_slab_depth must be positive.")
     if native_threads_per_worker is not None and native_threads_per_worker < 1:
@@ -955,6 +1051,9 @@ def run_parallel_tiles(input_czi: Path, registration_channel: int, output: Path,
     tile_dir = output / "tiles"; tile_dir.mkdir(parents=True, exist_ok=True)
     debug_tile_dir = output / "unstraightened_debug_tiles"
     if write_unstraightened_debug: debug_tile_dir.mkdir(parents=True, exist_ok=True)
+    review_dir = output / "review"
+    if write_unfused_review:
+        review_dir.mkdir(exist_ok=True)
     progress_dir = output / "progress"
     write_overview(progress_dir, status="running", group_count=len(groups), resource_allocation=allocation,
                    **timestamp_fields("job_started"))
@@ -974,7 +1073,8 @@ def run_parallel_tiles(input_czi: Path, registration_channel: int, output: Path,
             futures = {pool.submit(_fuse_one_column_slabbed, str(input_czi), registration_channel, meta.voxel_size_um,
                                    group, index, str(tile_dir / f"tile_{index:03d}.czi"), compression_options,
                                    allocation["threads_per_worker"], str(progress_dir), max_slab_depth,
-                                   cuda_enabled, cuda_lock, scratch): index
+                                   cuda_enabled, cuda_lock, scratch,
+                                   review_path=str(review_dir / f"column_{index:03d}.czi") if write_unfused_review else None): index
                        for index, group in enumerate(groups)}
             for future in as_completed(futures):
                 records.append(future.result())
@@ -993,7 +1093,8 @@ def run_parallel_tiles(input_czi: Path, registration_channel: int, output: Path,
                 "nvme_staging": staging,
                 "compression_options": compression_options, "tile_files": [record["tile_file"] for record in records],
                 "unstraightened_debug_tile_files": [record["unstraightened_debug_tile_file"] for record in records if record["unstraightened_debug_tile_file"]],
-                "columns": records, "mosaic": mosaic, "overlap_qc": qc, "seconds": perf_counter() - started,
+                "columns": records, "mosaic": mosaic, "overlap_qc": qc,
+                "review_files": [record["review_file"] for record in records if record.get("review_file")], "seconds": perf_counter() - started,
                 "output_czi": str(output / "fused.czi"), "result_json": str(output / "zen_assembly.json")}
     (output / "tile_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     write_overview(progress_dir, status="complete", group_count=len(groups), resource_allocation=allocation,

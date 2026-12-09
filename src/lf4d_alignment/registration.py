@@ -11,7 +11,15 @@ def phase_correlation_shift(
     initial_shift: tuple[int, int, int] | None = None,
     max_deviation: tuple[int, int, int] | None = None,
 ) -> tuple[int, int, int]:
-    """Estimate an integer ZYX moving shift, optionally bounded around metadata.
+    return phase_correlation_peaks(reference, moving, initial_shift, max_deviation, count=1)[0]
+
+
+def phase_correlation_peaks(
+    reference: np.ndarray, moving: np.ndarray,
+    initial_shift: tuple[int, int, int] | None,
+    max_deviation: tuple[int, int, int] | None, *, count: int = 3,
+) -> list[tuple[int, int, int]]:
+    """Estimate integer ZYX moving shifts, optionally bounded around metadata.
 
     When an initial shift is supplied, FFT correlation is only allowed to refine
     within `max_deviation`. This prevents correlation from displacing a scene far
@@ -31,7 +39,7 @@ def phase_correlation_shift(
         peak = np.unravel_index(np.argmax(np.abs(correlation)), reference.shape)
         shift = np.asarray(peak, dtype=int)
         shift[shift > shape // 2] -= shape[shift > shape // 2]
-        return tuple(int(value) for value in shift)
+        return [tuple(int(value) for value in shift)]
 
     baseline = np.asarray(initial_shift, dtype=int)
     limits = np.asarray(max_deviation, dtype=int)
@@ -45,7 +53,15 @@ def phase_correlation_shift(
         )
     ).reshape(3, -1).T
     values = np.abs(correlation)[tuple((candidates % shape).T)]
-    return tuple(int(value) for value in candidates[np.argmax(values)])
+    peaks = []
+    for _ in range(count):
+        index = int(np.argmax(values))
+        if not np.isfinite(values[index]):
+            break
+        peak = candidates[index]
+        peaks.append(tuple(int(value) for value in peak))
+        values[np.all(np.abs(candidates - peak) <= 1, axis=1)] = -np.inf
+    return peaks
 
 
 def overlap_slices(shape: tuple[int, int, int], shift: tuple[int, int, int]) -> tuple[tuple[slice, ...], tuple[slice, ...]]:

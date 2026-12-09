@@ -92,7 +92,11 @@ def _regions(records, scratch: Path, fused_shape, shape):
                     masks[pair] = np.zeros(shape, dtype=bool)
                 masks[pair][bounds] |= reduced
         for pair in sorted(masks):
-            yield masks[pair], record["pairs"][pair]["selected_ncc"]
+            yield masks[pair], _qc_score(record["pairs"][pair])
+
+
+def _qc_score(pair):
+    return pair.get("final_preblend_ncc", pair.get("selected_ncc"))
 
 
 def write_overlap_qc(path: Path, scratch: Path, records: list[dict], mosaic: dict) -> dict:
@@ -132,5 +136,42 @@ def write_overlap_qc(path: Path, scratch: Path, records: list[dict], mosaic: dic
         "path": str(path), "shape_zyx": list(shape), "spacing_xyz_um": list(reversed(spacing)),
         "origin_xyz_um": origin, "downsample_factor": _DOWNSAMPLE,
         "undefined_pairs": [[pair["left"], pair["right"]] for record in records
-                            for pair in record["pairs"] if pair["selected_ncc"] is None],
+                            for pair in record["pairs"] if _qc_score(pair) is None],
     }
+
+
+class PreblendNcc:
+    """Accumulate Pearson statistics on adjacent, jointly supported samples."""
+
+    def __init__(self, pairs: int):
+        self.moments = np.zeros((pairs, 6), dtype=np.float64)
+
+    def new_slab(self):
+        previous = None
+
+        def add(index: int, pixels: np.ndarray, valid: np.ndarray) -> None:
+            nonlocal previous
+            if previous is not None and previous[0] + 1 == index:
+                common = previous[2] & valid
+                self.add(index - 1, previous[1], pixels, common)
+            previous = (index, pixels, valid)
+
+        return add
+
+    def add(self, pair: int, left: np.ndarray, right: np.ndarray, common: np.ndarray) -> None:
+        a = left[common].astype(np.float64)
+        b = right[common].astype(np.float64)
+        self.moments[pair] += (
+            a.size, a.sum(), b.sum(), np.sum(a * a), np.sum(b * b), np.sum(a * b),
+        )
+
+    def results(self):
+        for n, a, b, aa, bb, ab in self.moments:
+            score = None
+            if n > 1:
+                va, vb = aa - a * a / n, bb - b * b / n
+                if va > 0 and vb > 0:
+                    value = (ab - a * b / n) / np.sqrt(va * vb)
+                    if np.isfinite(value):
+                        score = float(np.clip(value, -1, 1))
+            yield score, int(n)

@@ -1,0 +1,9 @@
+<?xml version='1.0' encoding='utf-8'?>
+<Script><Context>Zen26</Context><Version>1.0</Version><Language>Python3</Language><Text>"""Install this launcher in ZEN and set PROJECT_ROOT to the LF4D checkout."""
+import os
+
+PROJECT_ROOT = r"D:\LF4D_Alignment_Utility"
+launcher = os.path.join(PROJECT_ROOT, "zen_macros", "LF4D_FullFusion.py")
+with open(launcher, "rb") as source:
+    exec(compile(source.read(), launcher, "exec"), globals())
+</Text><Description>Launch LF4D fusion from the active CZI.</Description><Row>1</Row><Column>1</Column></Script>

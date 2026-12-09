@@ -114,6 +114,13 @@ result = {
     "verified_tile_starts_xy_px": verified, "verified_bounds": str(verify.Core.Bounds),
     "compression": "ZEN ForceCompressed + Zstd, quality 100",
 }
+if manifest.get("review_files"):
+    result["review_files"] = manifest["review_files"]
+if any("pairs" in record for record in manifest.get("columns", [])):
+    result["column_registration"] = [
+        {"tile": record["tile"], "scenes": record["scenes"], "pairs": record.get("pairs", [])}
+        for record in manifest["columns"]
+    ]
 if manifest.get("overlap_qc"):
     result["overlap_qc"] = manifest["overlap_qc"]
 with open(manifest.get("result_json", output_czi + ".json"), "w") as handle:

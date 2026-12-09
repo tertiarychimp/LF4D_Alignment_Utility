@@ -72,3 +72,17 @@ def test_thin_overlap_is_mapped_to_the_final_mosaic_across_slabs(tmp_path):
     with czi.open_czi(str(path)) as reader:
         for z in range(2):
             assert (reader.read(plane={"C": 0, "Z": z}) == [0, 128, 255]).all()
+
+
+def test_preblend_ncc_uses_shared_support_and_final_score_takes_priority():
+    from lf4d_alignment.overlap_qc import PreblendNcc, _qc_score
+
+    accumulator = PreblendNcc(2)
+    slab = accumulator.new_slab()
+    slab(0, np.array([0, 2, 9]), np.array([True, True, False]))
+    slab(1, np.array([3, 1, 0]), np.array([True, True, True]))
+    slab = accumulator.new_slab()
+    slab(2, np.array([3, 1, 0]), np.array([True, True, True]))
+    assert list(accumulator.results()) == [(-1.0, 2), (None, 0)]
+    assert _qc_score({"selected_ncc": .9, "final_preblend_ncc": .1}) == .1
+    assert _qc_score({"selected_ncc": .9, "final_preblend_ncc": None}) is None
