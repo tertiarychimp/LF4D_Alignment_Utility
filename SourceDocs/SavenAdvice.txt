@@ -1,0 +1,12 @@
+Our workflow generally follows this sequence:
+FFT-based phase correlation: Just for initial alignment, bringing the volumes close enough together so subsequent algorithms don't waste time searching or get stuck in local optima.
+2D affine registration: Refines the alignment in XY.
+3D affine registration: Refines the alignment across the full volume. This is essentially where the SITK-IBEX Imaris extension stops.
+Deformable registration: For more extensive alignment, you can use deformation fields. I've experimented with the Demons algorithm in SimpleITK, but it's very computationally expensive.
+A few things I've found useful for speeding things up:
+Multiresolution pyramids: Downsample the volumes to different resolutions and progressively refine the alignment from coarse to fine. This is particularly useful for the more expensive stages rather than the initial FFT.
+Overlapping patches: After initial FFT alignment, divide the volumes into overlapping patches so you can process them in parallel across multiple CPU threads. The overlap also helps when stitching everything back together.
+Progressive alignment: Each stage initializes the next, which helps with both speed and convergence.
+There are also some interesting deep-learning approaches worth looking into, particularly VoxelMorph, TransMorph, and LapIRN. Once trained, these can potentially predict deformation fields much faster than traditional iterative methods. I've actually started working on a hybrid approach combining conventional registration with deep learning, although I haven't had much time to work on it. I also plan to benchmark the existing deep-learning methods when I get back to it, so I can't really comment on how well they perform yet.
+One other thing I'd recommend is automated QC after registration. Some useful metrics include normalized cross-correlation (NCC) or mutual information (MI) for image similarity, target registration error (TRE) if you have identifiable landmarks, and Dice coefficient if you have segmented structures. For deformable registration, checking the Jacobian determinant is also important to catch unrealistic distortions or folding. I'd also check the alignment at patch boundaries and on the original-resolution volumes.
+Your Docker idea sounds like a good approach. SimpleITK would be a great starting point since it already supports most of these methods and can export transformations that you could pass back to ZEN.

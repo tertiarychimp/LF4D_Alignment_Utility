@@ -1,0 +1,8 @@
+FROM lf4d-alignment:dev
+
+# Experimental only: this image is never used by the production ZEN launcher.
+RUN apt-get update && apt-get install -y --no-install-recommends cuda-cudart-dev-12-6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m pip install --no-cache-dir cupy-cuda12x==13.4.1
+
+ENTRYPOINT ["python", "/replay/gpu_replay.py"]

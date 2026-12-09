@@ -1,0 +1,25 @@
+services:
+  alignment:
+    build: .
+    image: lf4d-alignment:dev
+    env_file: .env
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+      LF4D_LOG_LEVEL: ${LF4D_LOG_LEVEL:-INFO}
+    gpus:
+      - driver: nvidia
+        count: all
+        capabilities: [gpu]
+    volumes:
+      - type: bind
+        source: ${LF4D_INPUT_DIR}
+        target: /input
+        read_only: true
+      - type: bind
+        source: ${LF4D_OUTPUT_DIR}
+        target: /output
+      - type: bind
+        source: ${LF4D_NVME_STAGE_DIR:-C:/TempFusionFolder}
+        target: /stage
+    command: ["inspect", "/input/BeadStack1.czi", "/input/BeadStack2_bottom10_then_top.czi", "--output", "/output/inspection.json"]
+

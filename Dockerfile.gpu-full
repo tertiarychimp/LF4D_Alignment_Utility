@@ -1,0 +1,10 @@
+FROM lf4d-alignment:dev
+
+# Separate benchmark image. The production image and ZEN launcher are unchanged.
+RUN apt-get update && apt-get install -y --no-install-recommends cuda-cudart-dev-12-6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m pip install --no-cache-dir cupy-cuda12x==13.4.1
+COPY src /app/src
+RUN python -m pip install --no-deps .
+
+ENTRYPOINT ["lf4d-align"]
