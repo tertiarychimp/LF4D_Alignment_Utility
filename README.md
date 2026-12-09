@@ -1,6 +1,6 @@
 # LF4D Alignment Utility
 
-Dockerized CZI registration and fusion utility for ZEN/CZMAC workflows. The initial release targets multiple single-channel, single-position 3D CZI stacks and emits a fused CZI.
+Dockerized CZI registration and fusion utility for ZEN/CZMAC workflows. 
 
 ## Distribution
 
